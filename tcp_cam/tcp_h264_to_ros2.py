@@ -4,6 +4,7 @@ import sys
 import time
 
 import cv2
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -18,45 +19,25 @@ except Exception:
     HAS_CIM = False
 
 
-# def make_gst_pipeline(host: str, port: int, width: int = None, height: int = None) -> str:
-#     """
-#     GStreamer pipeline to receive raw H.264 over TCP and decode to BGR frames for OpenCV.
-#     rpicam-vid emits Annex B H.264 straight over TCP, which this handles.
-#     """
-#     caps = ""
-#     if width and height:
-#         # Downstream caps after decode (optional; helps appsink sizing)
-#         caps = f" ! video/x-raw,format=BGR,width={width},height={height}"
-#     pipeline = (
-#         f"tcpclientsrc host={host} port={port} "
-#         f"! h264parse "
-#         f"! avdec_h264 "
-#         f"! videoconvert"
-#         f"{caps} "
-#         f"! appsink drop=true max-buffers=1 sync=false"
-#     )
-#     return pipeline
-def make_gst_pipeline(host: str, port: int, width: int = None, height: int = None) -> str:
-    """
-    Receive raw H.264 over TCP and decode to BGR.
-    Caps declare Annex B (byte-stream) with AU alignment.
-    """
-    # Don’t force width/height caps here; let decoder negotiate.
-    # If you really want to fix size, do it after videoconvert with videoscale + caps.
-    pipeline = (
+def make_gst_pipeline(host, port, width=None, height=None):
+    return (
         f"tcpclientsrc host={host} port={port} "
-        f"! queue "
-        f"! video/x-h264,stream-format=byte-stream,alignment=au "
-        f"! h264parse "
-        f"! avdec_h264 "
+        f"! decodebin "
         f"! videoconvert "
-        f"! appsink drop=true max-buffers=1 sync=false"
+        f"! video/x-raw,format=BGR "
+        f"! appsink name=appsink drop=true max-buffers=1 sync=false"
     )
-    return pipeline
-
 
 
 class TcpH264ToRos(Node):
+    # ---- Default intrinsics (used when no valid CameraInfo URL) ----
+    DEFAULT_K = np.array([[2919.4, 0.0, 1268.9],
+                          [0.0, 2912.6, 933.3],
+                          [0.0,    0.0,    1.0]], dtype=np.float64)
+    # OpenCV plumb_bob order: [k1, k2, t1, t2, k3]
+    DEFAULT_D = np.array([-0.4591, 0.4046, 0.0027, -0.00093, -0.4821], dtype=np.float64)
+    DEFAULT_DISTORTION_MODEL = 'plumb_bob'
+
     def __init__(self, args):
         super().__init__('tcp_h264_to_ros')
         self.declare_parameter('frame_id', args.frame_id)
@@ -75,19 +56,33 @@ class TcpH264ToRos(Node):
         self.frame_id = args.frame_id
         self.rate_hz = args.rate
 
-        # Optional CameraInfo
+        # Try to load CameraInfo via camera_info_manager (preferred if valid)
         self.cam_info = None
+        self.use_defaults = False
         if args.info_url and HAS_CIM:
             cim_name = args.camera_name if args.camera_name else "tcp_camera"
             self.cim = CameraInfoManager(cname=cim_name, url=args.info_url)
             if self.cim.validateURL(args.info_url):
                 self.cim.loadCameraInfo()
-                self.cam_info = self.cim.getCameraInfo()
-                self.get_logger().info(f"Loaded CameraInfo from {args.info_url}")
+                # Only accept if something meaningful loaded (non-empty K)
+                loaded = self.cim.getCameraInfo()
+                if loaded and any(loaded.k):
+                    self.cam_info = loaded
+                    self.get_logger().info(f"Loaded CameraInfo from {args.info_url}")
+                else:
+                    self.get_logger().warn(f"CameraInfo loaded from {args.info_url} is empty; using default intrinsics.")
+                    self.use_defaults = True
             else:
-                self.get_logger().warn(f"Invalid CameraInfo URL: {args.info_url}")
+                self.get_logger().warn(f"Invalid CameraInfo URL: {args.info_url}. Using default intrinsics.")
+                self.use_defaults = True
         elif args.info_url and not HAS_CIM:
-            self.get_logger().warn("camera_info_manager not available; skipping CameraInfo publishing.")
+            self.get_logger().warn("camera_info_manager not available; publishing default intrinsics.")
+            self.use_defaults = True
+        else:
+            # No info URL provided → use defaults
+            self.use_defaults = True
+            if self.pub_info is not None:
+                self.get_logger().info("No --info-url provided; publishing default CameraInfo with built-in intrinsics.")
 
         # Build and open the GStreamer pipeline
         gst = make_gst_pipeline(args.host, args.port, args.width, args.height)
@@ -101,11 +96,46 @@ class TcpH264ToRos(Node):
         # Timer to poll frames
         self.timer = self.create_timer(1.0 / self.rate_hz, self.loop_once)
 
+    def _make_default_camera_info(self, width: int, height: int) -> CameraInfo:
+        """
+        Build a CameraInfo message from the default K and D for the current frame size.
+        """
+        ci = CameraInfo()
+        ci.header.frame_id = self.frame_id
+        ci.width = int(width)
+        ci.height = int(height)
+
+        # Intrinsic K (flattened row-major list)
+        ci.k = self.DEFAULT_K.flatten().tolist()
+
+        # Rectification matrix (identity)
+        ci.r = [1.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0]
+
+        # Projection matrix P = [K | 0] for monocular camera
+        fx = self.DEFAULT_K[0, 0]
+        fy = self.DEFAULT_K[1, 1]
+        cx = self.DEFAULT_K[0, 2]
+        cy = self.DEFAULT_K[1, 2]
+        ci.p = [fx, 0.0, cx, 0.0,
+                0.0, fy, cy, 0.0,
+                0.0, 0.0, 1.0, 0.0]
+
+        # Distortion
+        ci.distortion_model = self.DEFAULT_DISTORTION_MODEL
+        ci.d = self.DEFAULT_D.astype(float).tolist()
+
+        return ci
+
     def loop_once(self):
         ok, frame = self.cap.read()
         if not ok or frame is None:
-            # Stream may have hiccuped—log once in a while
-            self.get_logger().warn_throttle(5.0, "No frame received from TCP stream")
+            # If your environment lacks warn_throttle, replace with a simple warn or rate-limit manually.
+            try:
+                self.get_logger().warn_throttle(5.0, "No frame received from TCP stream")
+            except Exception:
+                self.get_logger().warn("No frame received from TCP stream")
             return
 
         stamp = self.get_clock().now().to_msg()
@@ -119,18 +149,23 @@ class TcpH264ToRos(Node):
         msg.header.frame_id = self.frame_id
         self.pub_img.publish(msg)
 
-        # Publish camera info if available
-        if self.cam_info and self.pub_info is not None:
-            ci = CameraInfo()
-            ci.header.stamp = stamp
-            ci.header.frame_id = self.frame_id
-            ci.height = msg.height
-            ci.width = msg.width
-            ci.k = self.cam_info.k
-            ci.d = list(self.cam_info.d)
-            ci.r = self.cam_info.r
-            ci.p = self.cam_info.p
-            ci.distortion_model = self.cam_info.distortion_model
+        # Publish camera info (from URL if valid, else from defaults)
+        if self.pub_info is not None:
+            if self.cam_info is not None and not self.use_defaults:
+                ci = CameraInfo()
+                ci.header.stamp = stamp
+                ci.header.frame_id = self.frame_id
+                ci.height = msg.height
+                ci.width = msg.width
+                ci.k = list(self.cam_info.k)
+                ci.d = list(self.cam_info.d)
+                ci.r = list(self.cam_info.r)
+                ci.p = list(self.cam_info.p)
+                ci.distortion_model = self.cam_info.distortion_model
+            else:
+                ci = self._make_default_camera_info(msg.width, msg.height)
+                ci.header.stamp = stamp
+
             self.pub_info.publish(ci)
 
     def destroy_node(self):
@@ -148,7 +183,7 @@ def main():
     parser.add_argument('--topic', default='/camera/image_raw')
     parser.add_argument('--info-topic', default='/camera/camera_info',
                         help='Set empty to disable CameraInfo publishing')
-    parser.add_argument('--info-url', default='',
+    parser.add_argument('--info-url', default='/root/xalo_ws/src/tcp_cam/config/calibration.yaml',
                         help='camera_info_manager URL, e.g. file:///path/calibration.yaml')
     parser.add_argument('--camera-name', default='tcp_camera')
     parser.add_argument('--frame-id', default='camera_link')
@@ -170,3 +205,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
